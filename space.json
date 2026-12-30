@@ -1,0 +1,8 @@
+{
+  "description": "友達の顔をスマホで撮ると取り憑いている妖怪が写る非公式ファンサイト。全223体の妖怪メダルを集めよう。写真は端末内だけで処理されます。",
+  "entry": "client/dist/index.html",
+  "name": "ふしぎなレンズ",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "husiginarenzu-shi-zuo-saito"
+}
