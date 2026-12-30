@@ -2,8 +2,8 @@
 //
 // 友達の顔を撮ると、取り憑いている妖怪が写る——「ふしぎなレンズ」を
 // スマホで遊べるようにしたファンサイト。撮影・判定・結果画像の生成はすべてブラウザ内で完結し、
-// 顔写真やカメラ映像がサーバーへ送られることはありません。サーバーに
-// 残るのは図鑑の記録（妖怪の種類・回数・日付）だけです。
+// 顔写真やカメラ映像がサーバーへ送られることはありません。残るのは
+// 図鑑の記録（妖怪の種類・回数・日付）だけで、静的公開版では端末内に保存します。
 //
 // 妖怪の画像は許可証を確認するまで種族カラーのシルエット表示です。
 // 差し替えは client/src/yokai.ts の YOKAI_IMAGE_URLS を埋めるだけです
@@ -14,12 +14,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
-import { api } from "./api";
+import { getCollection, recordSighting, resetCollection } from "./collectionApi";
 import { checkLiveness, detectFace, preloadFaceModel, type FaceBox } from "./faceDetect";
 import {
   BADGES,
   ENMA,
   LEGACY_YOKAI,
+  LEGEND_SEALS,
   POOL_IDS,
   ZERO_IDS,
   ZERO_YOKAI,
@@ -32,7 +33,7 @@ import {
   type Yokai,
 } from "./yokai";
 
-type Screen = "home" | "camera" | "scanning" | "result" | "zukan";
+type Screen = "home" | "choose" | "camera" | "scanning" | "result" | "zukan";
 type Facing = "environment" | "user";
 /** スキャン演出の段階：探す → タメ（収束＋静寂）→ 出現の爆発 */
 type ScanPhase = "scan" | "tame" | "burst";
@@ -70,7 +71,7 @@ const WELCOME_KEY = "husigi-lens-welcomed-v1";
 const HOW_STEPS = [
   {
     title: "友達の顔を枠に入れて撮影",
-    body: "レンズを開くとカメラが自動でつくよ。丸いレンズの枠に顔が入るようにして、シャッターを押してね。「顔を少し動かしてね」と出たら、顔を少し左右に動かしてね。写真を選んでも遊べるよ。顔が映ってないときや、イラスト・画面・印刷物の顔では妖怪は出てこないよ。",
+    body: "レンズを開くと「カメラで撮る」と「写真を選ぶ」の二択が出るよ。カメラなら丸いレンズの枠に顔が入るようにして、シャッターを押してね。「顔を少し動かしてね」と出たら、顔を少し左右に動かしてね。写真フォルダの写真を選んでも遊べるよ。顔が映ってないときや、イラスト・画面・印刷物の顔では妖怪は出てこないよ。",
   },
   {
     title: "取り憑いている妖怪が出現",
@@ -338,18 +339,38 @@ async function judgeYokai(
   const countOf = (id: string) => judgeCtx.counts.get(id) ?? 0;
 
   // 出現プールはウォッチ段階で決まる。初代では223体以外は影もヒントも出さず完全除外
-  const activePool = judgeCtx.watchTier >= 1 ? [...YOKAI, ...ZERO_YOKAI] : YOKAI;
+  // No.94 トゲニャン・No.95 ワルニャンは、No.93 ジバニャンを登録するまで
+  // 出現プールに入れない（天井の新規確定でも出ない）。登録後は通常通り出現する
+  const jibanyanRegistered = countOf("jibanyan") > 0;
+  const tsuchinokoRegistered = countOf("y189") > 0;
+  const activePool = (
+    judgeCtx.watchTier >= 1 ? [...YOKAI, ...ZERO_YOKAI] : YOKAI
+  ).filter(
+    (y) =>
+      // レジェンド5体は通常出現しない（封印妖怪8体の登録でだけ解放）。
+      // 天井・同じ顔・被り減衰・激レア枠のどれからも出ないようプール外に置く
+      !y.isLegend &&
+      // 宝石ニャン5体（No.219〜223）は今後のアップデートで出す予定のため、
+      // 現時点ではレンズに現れない（天井・同じ顔・激レア枠でも出ない）
+      !y.isJewel &&
+      (jibanyanRegistered || (y.id !== "y094" && y.id !== "y095")) &&
+      // No.190 フクリュウは No.189 ツチノコを登録するまで現れない
+      // （天井の新規確定・同じ顔判定でも出ない）
+      (tsuchinokoRegistered || y.id !== "y190"),
+  );
   const undiscovered = activePool.filter((y) => countOf(y.id) === 0);
   // 天井：新規なしが15回続いたら次は新規確定（たまに違う妖怪が出る程度）
   const pity = judgeCtx.noNewStreak >= 15 && undiscovered.length > 0;
 
-  // ツチノコパンダは激レア枠（特徴スコアが突出した人だけ、約0.5%）。
+  // ツチノコパンダは激レア枠。通常キャラ1体あたりの平均出現率
+  // （約0.45%）の約1000分の1（約0.00045%）になるよう、特徴スコアの
+  // 閾値を2.44にした（スコア分布の標準偏差約0.55で上位約0.00045%）。
   // その人は撮り直しても基本ツチノコパンダが取り憑いてる。
   // ただし所持済みなら被り減衰で出にくくなり、他の妖怪が出やすくなる
   const legend = YOKAI_BY_ID.get("tsuchinokopanda");
   if (
     legend &&
-    projectionScore(features, legend.id) > 1.42 &&
+    projectionScore(features, legend.id) > 2.44 &&
     !(pity && countOf(legend.id) > 0) &&
     Math.random() < ownedFactor(countOf(legend.id))
   ) {
@@ -389,6 +410,10 @@ async function judgeYokai(
       Math.sqrt(Math.max(y.weight, 1) / 25) *
       ownedFactor(countOf(y.id)) *
       ((y.watchTier ?? 0) >= 1 ? 8 : 1) *
+      // No.189 ツチノコと No.190 フクリュウは滅多に出ないレア枠：
+      // 抽選の重みを約10分の1にする（天井の新規確定でも同じ倍率。
+      // 被り減衰・同じ顔の仕様はそのまま）
+      (y.id === "y189" || y.id === "y190" ? 0.1 : 1) *
       (i === baseIdx ? 2 : 1);
     return w;
   });
@@ -605,6 +630,28 @@ function playLegendFanfare(muted: boolean) {
     tone(ac, freq, 0.58 + i * 0.11, 0.45, "sine", 0.028),
   );
   [2093, 2637, 3136].forEach((freq, i) => tone(ac, freq, 1.45 + i * 0.12, 0.5, "sine", 0.026));
+}
+
+/**
+ * 封印の鍵が開く音（シンセ生成）：メダルが飛ぶシュッ → 鍵穴にカチャッ →
+ * 鎖がピキッと割れる音 → 小さなキラキラ。映像のタイミングに合わせる。
+ */
+function playSealUnlock(muted: boolean) {
+  const ac = ensureAudio(muted);
+  if (!ac) return;
+  try {
+    noiseSweep(ac, 0.2, 0.85, 700, 5200, 0.035); // メダルが飛ぶ
+    tone(ac, 2600, 1.18, 0.06, "square", 0.03); // カチャッ
+    tone(ac, 1750, 1.26, 0.07, "square", 0.026);
+    noiseSweep(ac, 1.3, 0.22, 6500, 1800, 0.06); // 鎖がピキッと割れる
+    tone(ac, 3200, 1.32, 0.12, "triangle", 0.03, 1400);
+    thump(ac, 1.36, 0.07, 150); // 鎖が落ちるドン
+    [2093, 2637, 3136].forEach((freq, i) =>
+      tone(ac, freq, 1.5 + i * 0.09, 0.35, "sine", 0.026),
+    );
+  } catch {
+    // 音が出なくても遊びは止めない
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1009,6 +1056,184 @@ function YokaiMedal({
         </>
       )}
     </div>
+  );
+}
+
+/** 鍵（錠）のSVG。open のときツルが開いた姿になる */
+function SealLockIcon({
+  open = false,
+  className = "",
+  style,
+}: {
+  open?: boolean;
+  className?: string;
+  style?: CSSProperties;
+}) {
+  return (
+    <svg
+      viewBox="0 0 30 36"
+      className={`${open ? "seal-lock--open " : ""}${className}`}
+      style={style}
+      aria-hidden="true"
+    >
+      <path
+        className="seal-shackle"
+        d="M8 17 V11 a7 7 0 0 1 14 0 V17"
+        fill="none"
+        stroke={open ? "#f5c542" : "#cbd5e1"}
+        strokeWidth="4.5"
+        strokeLinecap="round"
+      />
+      <rect
+        x="3"
+        y="16"
+        width="24"
+        height="18"
+        rx="4"
+        fill={open ? "#ffd94d" : "#94a3b8"}
+        stroke="#2b3444"
+        strokeWidth="2.4"
+      />
+      <circle cx="15" cy="23" r="3.2" fill="#2b3444" />
+      <rect x="13.7" y="23" width="2.6" height="6" rx="1.3" fill="#2b3444" />
+    </svg>
+  );
+}
+
+/**
+ * レジェンド封印の檻シーン（CSS 3D）。
+ * 檻の中のレジェンドに鎖と鍵が8つ付いていて、開いた数だけ鎖が外れている。
+ * animateNewest のとき、メダルが鍵穴へ飛んで入り、
+ * 鎖がピキッと割れて1本外れる。8つ全部開くと扉が開いてレジェンドが出てくる。
+ * 封印妖怪がどれかは事前に分からない表示のままにする：飛ぶメダルに
+ * 本人を出すのは、新規ゲット直後の結果画面（flyingMedal 指定時）だけ。
+ * それ以外は特定できない無地の銀縁メダル（？）を飛ばす。
+ */
+function LegendSealScene({
+  opened,
+  legend = null,
+  animateNewest = false,
+  flyingMedal = null,
+  muted = true,
+  className = "",
+}: {
+  /** 開いている鍵の数（0〜8） */
+  opened: number;
+  /** 解放済み／解放の瞬間だけレジェンド本人を出す。封印中は null（？？？） */
+  legend?: Yokai | null;
+  animateNewest?: boolean;
+  /** ゲット直後だけ：鍵穴へ飛ぶ、ゲットした妖怪本人のメダル */
+  flyingMedal?: Yokai | null;
+  muted?: boolean;
+  className?: string;
+}) {
+  const total = 8;
+  const newest = animateNewest ? opened - 1 : -1;
+  const allOpen = opened >= total;
+  const playedRef = useRef(false);
+  useEffect(() => {
+    if (!animateNewest || playedRef.current) return;
+    playedRef.current = true;
+    playSealUnlock(muted);
+    if (allOpen) {
+      const t = setTimeout(() => playLegendFanfare(muted), 2350);
+      return () => clearTimeout(t);
+    }
+  }, [animateNewest, allOpen, muted]);
+  return (
+    <div
+      className={`seal-scene ${className}`}
+      role="img"
+      aria-label={
+        allOpen && legend
+          ? `封印が解けて${legend.name}が檻から出てきた`
+          : `レジェンド妖怪の封印。鍵が${opened}/${total}開いている`
+      }
+    >
+      <div className="seal-cage aspect-[4/3] w-full">
+        <div className="seal-floor" aria-hidden="true" />
+        <div className="seal-inside">
+          <div className={allOpen && animateNewest ? "seal-emerge" : "seal-sway"}>
+            {legend ? (
+              <YokaiMedal yokai={legend} discovered={allOpen} className="h-28 w-28 sm:h-32 sm:w-32" />
+            ) : (
+              <div
+                className="flex h-28 w-28 items-center justify-center rounded-full border-4 border-[#93a5b8] text-4xl font-black text-[#e2e8f0] shadow-[inset_0_0_24px_rgba(0,0,0,0.55)] sm:h-32 sm:w-32"
+                style={{
+                  background:
+                    "radial-gradient(circle at 38% 30%, #64748b 0%, #334155 58%, #1e293b 100%)",
+                }}
+                aria-hidden="true"
+              >
+                ？？？
+              </div>
+            )}
+          </div>
+        </div>
+        <div
+          className={`seal-door ${allOpen ? (animateNewest ? "seal-door--opening" : "seal-door--open") : ""}`}
+          aria-hidden="true"
+        />
+        {Array.from({ length: total }, (_, i) => {
+          const isOpened = i < opened;
+          const isNewest = i === newest;
+          const lockLeft = i % 2 === 0 ? "38%" : "62%";
+          return (
+            <div
+              key={i}
+              className={`seal-chain-row ${isNewest ? "seal-chain-row--new" : isOpened ? "seal-chain-row--opened" : ""}`}
+              style={{ top: `${7 + i * 11.5}%` }}
+              aria-hidden="true"
+            >
+              <span className="seal-chain-half seal-chain-half--l" />
+              <span className="seal-chain-half seal-chain-half--r" />
+              {isNewest && <span className="seal-crack-flash" style={{ left: lockLeft }} />}
+              <SealLockIcon
+                open={isOpened}
+                className={`seal-lock ${isNewest ? "seal-lock--new" : isOpened ? "seal-lock--open" : ""}`}
+                style={{ left: lockLeft }}
+              />
+              {isNewest && (
+                <span className="seal-medal-fly" style={{ left: lockLeft }}>
+                  {flyingMedal ? (
+                    <YokaiMedal yokai={flyingMedal} badges={false} className="h-full w-full" />
+                  ) : (
+                    <span
+                      className="flex h-full w-full items-center justify-center rounded-full border-[3px] border-[#f8fafc] text-lg font-black text-[#33475c] shadow-[0_0_0_3px_#93a5b8]"
+                      style={{
+                        background:
+                          "radial-gradient(circle at 38% 30%, #ffffff 0%, #dbe4ee 55%, #93a5b8 100%)",
+                      }}
+                    >
+                      ？
+                    </span>
+                  )}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/** 鍵8つの進捗（開いた数だけ。封印妖怪は特定できない） */
+function SealLockProgress({ opened, total = 8 }: { opened: number; total?: number }) {
+  return (
+    <span
+      className="inline-flex items-center gap-0.5"
+      role="img"
+      aria-label={`封印の鍵 ${opened}/${total} 開いている`}
+    >
+      {Array.from({ length: total }, (_, i) => (
+        <SealLockIcon
+          key={i}
+          open={i < opened}
+          className={`h-6 w-5 ${i < opened ? "" : "opacity-45 saturate-0"}`}
+        />
+      ))}
+    </span>
   );
 }
 
@@ -2023,9 +2248,15 @@ async function buildResultImage(
   ctx.shadowBlur = 0;
   ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
-  ctx.font = "700 42px 'Hiragino Sans', sans-serif";
   ctx.fillStyle = theme.light;
-  ctx.fillText(`${yokai.tribe}　${"★".repeat(RARITY_STARS[yokai.rarity])} ${yokai.rarity}`, 56, photoH + 302);
+  const tribeLine = `${yokai.tribe}　${"★".repeat(RARITY_STARS[yokai.rarity])} ${yokai.rarity}　好物：${yokai.favorite}`;
+  let tribeFont = 42;
+  ctx.font = `700 ${tribeFont}px 'Hiragino Sans', sans-serif`;
+  while (ctx.measureText(tribeLine).width > W - 112 && tribeFont > 28) {
+    tribeFont -= 2;
+    ctx.font = `700 ${tribeFont}px 'Hiragino Sans', sans-serif`;
+  }
+  ctx.fillText(tribeLine, 56, photoH + 302);
   // 下部の行は重ならないよう下から積む：サイト名・日付・メダル数 → お題 → メダル
   const [yy = "", mm = "", dd = ""] = dateStr.split("-");
   const dateLabel = yy && mm && dd ? `${yy}/${Number(mm)}/${Number(dd)}` : dateStr;
@@ -2076,6 +2307,8 @@ interface RecordInfo {
   justUnlockedZeroWatch: boolean;
   justCompletedZero: boolean;
   justUnlockedEnma: boolean;
+  justUnlockedLegends: string[];
+  locksOpened: number[];
   questStreak: number;
 }
 
@@ -2113,6 +2346,13 @@ export function App() {
   const [scanPhase, setScanPhase] = useState<ScanPhase>("scan");
   /** 妖怪出現の少し後に「○○を激写した！」スタンプを出す（その後にメダル演出） */
   const [gekishaShown, setGekishaShown] = useState(false);
+  /**
+   * 封印妖怪を新規ゲットした時だけ、メダルゲット演出の直後に鍵外れ
+   * アニメーション（檻＋メダルが鍵穴へ＋鎖が1本外れる）を出す。
+   * 被りでは recordInfo.locksOpened / justUnlockedLegends が空なので出ない。
+   */
+  const [sealRevealShown, setSealRevealShown] = useState(false);
+  const sealRevealRef = useRef<HTMLDivElement | null>(null);
   const [pendingLegend, setPendingLegend] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<string | null>(null);
@@ -2126,6 +2366,9 @@ export function App() {
   const [zukanSearch, setZukanSearch] = useState("");
   const [discoveredFilter, setDiscoveredFilter] = useState<"all" | "found" | "missing">("all");
   const [selectedMedal, setSelectedMedal] = useState<Yokai | null>(null);
+  /** 読み込み時に封印が解けたレジェンド（＋エンマ）のメダルゲット演出キュー */
+  const [legendGetQueue, setLegendGetQueue] = useState<Yokai[]>([]);
+  const legendGetSeenRef = useRef<Set<string>>(new Set());
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -2139,7 +2382,7 @@ export function App() {
 
   const collection = useQuery({
     queryKey: ["collection"],
-    queryFn: () => api.getCollection({ date: localDateString() }),
+    queryFn: () => getCollection({ date: localDateString() }),
   });
   const entriesById = useMemo(() => {
     const map = new Map<string, { count: number; firstSeen: string; lastSeen: string }>();
@@ -2192,7 +2435,7 @@ export function App() {
       yokaiId: string;
       date: string;
       questClear?: boolean;
-    }) => api.recordSighting(args),
+    }) => recordSighting(args),
     onSuccess: (data) => {
       setRecordInfo({
         isNewSpecies: data.isNewSpecies,
@@ -2201,6 +2444,8 @@ export function App() {
         justUnlockedZeroWatch: data.justUnlockedZeroWatch,
         justCompletedZero: data.justCompletedZero,
         justUnlockedEnma: data.justUnlockedEnma,
+        justUnlockedLegends: data.justUnlockedLegends,
+        locksOpened: data.locksOpened,
         questStreak: data.questStreak,
       });
       if (data.justUnlockedEnma) playLegendFanfare(muted);
@@ -2211,7 +2456,7 @@ export function App() {
   });
 
   const reset = useMutation({
-    mutationFn: () => api.resetCollection({}),
+    mutationFn: () => resetCollection(),
     onSuccess: () => {
       setConfirmReset(false);
       void queryClient.invalidateQueries({ queryKey: ["collection"] });
@@ -2251,6 +2496,53 @@ export function App() {
       // 保存できなくても今回の演出は閉じる
     }
   };
+
+  /* 読み込み時に封印が解けたレジェンド（＋エンマ）はメダルゲット演出を出す */
+  useEffect(() => {
+    const data = collection.data;
+    if (!data) return;
+    const fresh: Yokai[] = [];
+    for (const id of data.justUnlockedLegends) {
+      if (legendGetSeenRef.current.has(id)) continue;
+      legendGetSeenRef.current.add(id);
+      const y = YOKAI_BY_ID.get(id);
+      if (y) fresh.push(y);
+    }
+    if (data.justUnlockedEnma && !legendGetSeenRef.current.has("enma")) {
+      legendGetSeenRef.current.add("enma");
+      fresh.push(ENMA);
+    }
+    if (fresh.length > 0) setLegendGetQueue((q) => [...q, ...fresh]);
+  }, [collection.data]);
+
+  /** レジェンドの封印進捗（開いた鍵の数）。封印妖怪自体は画面に出さない */
+  const sealOpenedCount = (legendId: string): number =>
+    (LEGEND_SEALS[legendId] ?? []).filter((id) => entriesById.has(id)).length;
+
+  /**
+   * 封印妖怪の新規ゲット直後の鍵外れ演出：メダルゲット演出
+   * （gekishaShown＋新規登録）を見せてから少し置いて檻を出し、
+   * その場でアニメーションが始まるよう画面内へスクロールする。
+   * 被り（isNewSpecies でない）や封印と関係ない妖怪では出さない。
+   */
+  const hasSealReveal =
+    recordInfo?.isNewSpecies === true &&
+    (recordInfo.locksOpened.some((opened) => opened < 8) ||
+      recordInfo.justUnlockedLegends.length > 0);
+  useEffect(() => {
+    if (screen !== "result" || !gekishaShown || !hasSealReveal || sealRevealShown) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const t = setTimeout(() => setSealRevealShown(true), reduced ? 450 : 1750);
+    return () => clearTimeout(t);
+  }, [screen, gekishaShown, hasSealReveal, sealRevealShown]);
+  useEffect(() => {
+    if (!sealRevealShown) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    sealRevealRef.current?.scrollIntoView({
+      behavior: reduced ? "auto" : "smooth",
+      block: "center",
+    });
+  }, [sealRevealShown]);
 
   const toggleMute = () => {
     const next = !muted;
@@ -2327,8 +2619,14 @@ export function App() {
     setScreen("home");
   };
 
-  /** レンズ画面を開く。カメラは画面に入った時点で自動で起動する */
+  /** レンズ起動時はまず「カメラで撮る／写真を選ぶ」の二択を出す */
   const openLens = () => {
+    setCameraError(null);
+    setScreen("choose");
+  };
+
+  /** 二択で「カメラで撮る」を選んだら撮影画面へ（カメラは自動で起動する） */
+  const openCamera = () => {
     setCameraError(null);
     setScreen("camera");
   };
@@ -2426,6 +2724,7 @@ export function App() {
       setRecordFailed(false);
       setSaveNote(null);
       setGekishaShown(false);
+      setSealRevealShown(false);
       setScanPhase("scan");
       setPendingLegend(false);
       setScreen("scanning");
@@ -2668,7 +2967,9 @@ export function App() {
       ? BADGES.find((b) => b.species === recordInfo.speciesCount)
       : undefined;
   const isLegendResult =
-    yokai?.rarity === "レジェンド" || recordInfo?.justUnlockedEnma === true;
+    yokai?.rarity === "レジェンド" ||
+    recordInfo?.justUnlockedEnma === true ||
+    (recordInfo?.justUnlockedLegends.length ?? 0) > 0;
   const heroYokai = [YOKAI_BY_ID.get("jibanyan"), YOKAI_BY_ID.get("komasan"), YOKAI_BY_ID.get("komajiro")] as Yokai[];
 
   const quest = questForDate(localDateString());
@@ -2701,7 +3002,7 @@ export function App() {
     selectedEnmaSecret || (selectedMedal?.id === "tsuchinokopanda" && !selectedDiscovered);
   const selectedTheme = selectedMedal ? themeFor(selectedMedal, selectedDiscovered) : UNDISCOVERED_THEME;
 
-  /* 妖怪大辞典：種族ごとのページ＋最後に特別ページ（レジェンド・宝石ニャン・エンマ） */
+  /* 妖怪大辞典：種族ごとのページ＋最後にその他ページ（レジェンド・宝石ニャン・エンマ） */
   const ZUKAN_TRIBES = [
     "イサマシ族", "フシギ族", "ゴーケツ族", "プリチー族",
     "ポカポカ族", "ウスラカゲ族", "ブキミー族", "ニョロロン族",
@@ -2717,7 +3018,7 @@ export function App() {
     })),
     {
       key: "special",
-      label: "特別ページ",
+      label: "その他ページ",
       theme: enmaJoined ? ENMA_THEME : SPECIAL_THEME,
       members: YOKAI.filter((y) => y.no !== null && y.no >= 214),
       special: true,
@@ -2790,7 +3091,7 @@ export function App() {
           }`}
         >
           {y.no !== null ? `No.${String(y.no).padStart(3, "0")}` : "特別枠"}
-          {y.isLegend ? " レジェンド" : y.no !== null && y.no >= 219 ? " 宝石ニャン" : ""}
+          {y.isLegend ? " レジェンド" : ""}
           {discovered ? ` ・ ${entry.count}回` : ""}
         </span>
       </button>
@@ -2832,7 +3133,7 @@ export function App() {
       <SafeAreaTopScrim
         backgroundColor="#8b5cf6"
       />
-      {(screen === "camera" || screen === "scanning") && (
+      {(screen === "choose" || screen === "camera" || screen === "scanning") && (
         <div
           className={`honke-bg fixed inset-0 ${screen === "scanning" ? "honke-bg--scan" : ""}`}
           aria-hidden="true"
@@ -3039,10 +3340,78 @@ export function App() {
         )}
 
 
-        {/* ---------------- カメラ ---------------- */}
-        {screen === "camera" && (
+        {/* ---------------- 二択：カメラで撮る／写真を選ぶ ---------------- */}
+        {screen === "choose" && (
           <div className="anim-screen-enter pt-4 pb-10 text-white">
             <div className="mb-3 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-label="ホームに戻る"
+                onClick={() => setScreen("home")}
+                className="icon-btn font-pop h-11 shrink-0 gap-1 px-4 text-base whitespace-nowrap text-[#14275c]"
+              >
+                <span aria-hidden="true">←</span>
+                戻る
+              </button>
+              <p className="font-pop note-outline text-lg whitespace-nowrap">どうやって探す？</p>
+              <button
+                type="button"
+                aria-label={muted ? "BGMと効果音を出す" : "BGMと効果音を消す"}
+                onClick={toggleMute}
+                className="icon-btn h-11 w-11"
+              >
+                <IconVolume muted={muted} />
+              </button>
+            </div>
+            <section className="upper-screen" aria-label="探し方を選ぶ">
+              <div className="upper-inner px-4 py-6">
+                <div className="flex justify-center">
+                  <QuestBanner />
+                </div>
+                <p className="font-pop mt-5 text-center text-xl text-white [text-shadow:0_2px_0_#14275c,0_4px_10px_rgba(20,39,92,0.6)]">
+                  取り憑いてる妖怪を探そう！
+                </p>
+                <button
+                  type="button"
+                  onClick={openCamera}
+                  className="menu-btn menu-red mt-6 px-6 py-5 text-2xl"
+                >
+                  <IconCamera />
+                  <span className="flex flex-col items-start leading-tight">
+                    カメラで撮る
+                    <span className="text-sm font-bold">今ここで友達の顔を撮る</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openFilePicker}
+                  disabled={checkingFace}
+                  className="menu-btn menu-white mt-4 px-6 py-5 text-2xl disabled:opacity-60"
+                >
+                  <IconImage />
+                  <span className="flex flex-col items-start leading-tight">
+                    写真を選ぶ
+                    <span className="text-sm font-bold text-[#3d5a99]">
+                      スマホの写真フォルダの写真から探す
+                    </span>
+                  </span>
+                </button>
+                <p className="mt-5 text-center text-xs leading-relaxed font-bold text-white [text-shadow:0_1px_3px_rgba(20,39,92,0.9)]">
+                  どちらも本物の顔だけに妖怪が取り憑くよ。
+                  <br />
+                  イラスト・画面・印刷物の顔では出てこないよ。
+                  <br />
+                  写真はこの端末の中だけで処理されます。
+                </p>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* ---------------- カメラ ---------------- */}
+        {screen === "camera" && (
+          <div className="anim-screen-enter -mx-4 pt-4 pb-10 text-white">
+            <div className="mb-3 flex items-center justify-between gap-2 px-3">
               <button
                 type="button"
                 aria-label="ホームに戻る"
@@ -3063,8 +3432,8 @@ export function App() {
               </button>
             </div>
 
-            <section className="upper-screen mt-1" aria-label="レンズ画面">
-              <div className="upper-inner px-3 py-3">
+            <section className="upper-screen upper-screen--lens mt-1" aria-label="レンズ画面">
+              <div className="upper-inner upper-inner--lens px-0 py-2">
             <div className="flex justify-center">
               <QuestBanner />
             </div>
@@ -3097,7 +3466,7 @@ export function App() {
                 </div>
               )}
               {cameraError && (
-                <div className="absolute inset-0 flex flex-col items-center justify-start gap-1 overflow-y-auto bg-[#2e1065]/95 px-9 pt-[9%] pb-3 text-center">
+                <div className="absolute inset-0 flex flex-col items-center justify-start gap-1 overflow-y-auto bg-[#2e1065]/95 px-12 pt-[17%] pb-3 text-center">
                   <p className="font-pop text-sm leading-snug text-white">{cameraError.title}</p>
                   <p className="text-[10px] leading-tight text-purple-100">{cameraError.body}</p>
                   <button
@@ -3133,7 +3502,7 @@ export function App() {
               </div>
             </section>
             <Hinge />
-            <section className="lower-panel px-4 py-4" aria-label="撮影パネル">
+            <section className="lower-panel mx-2 px-4 py-4" aria-label="撮影パネル">
             <p className="font-pop note-outline mb-3 text-center" role="status">
               {livenessPrompt
                 ? "顔を少し動かしてね"
@@ -3169,21 +3538,33 @@ export function App() {
                 {facing === "environment" ? "背面カメラ" : "前面カメラ"}
               </div>
             </div>
+            <button
+              type="button"
+              onClick={openFilePicker}
+              disabled={checkingFace}
+              className="menu-btn menu-white mt-4 w-full px-3 py-3 text-base disabled:opacity-60"
+            >
+              <IconImage />
+              写真を選ぶ
+            </button>
+            <p className="mt-2 text-center text-xs font-bold text-white [text-shadow:0_1px_3px_rgba(20,39,92,0.9)]">
+              スマホの写真フォルダの写真でも妖怪を探せるよ
+            </p>
             </section>
           </div>
         )}
 
         {/* ---------------- スキャン中 ---------------- */}
         {screen === "scanning" && photo && (
-          <div className="anim-screen-enter pt-4 pb-10 text-white">
+          <div className="anim-screen-enter -mx-4 pt-4 pb-10 text-white">
             <p
               className="font-pop note-outline mb-3 text-center text-lg"
               role="status"
             >
               {scanPhase === "tame" ? "……！？" : "妖怪をさがしています…"}
             </p>
-            <section className="upper-screen" aria-label="スキャン画面">
-              <div className="upper-inner px-3 py-3">
+            <section className="upper-screen upper-screen--lens" aria-label="スキャン画面">
+              <div className="upper-inner upper-inner--lens px-0 py-2">
             <div className="flex justify-center">
               <QuestBanner />
             </div>
@@ -3225,7 +3606,7 @@ export function App() {
               </div>
             </section>
             <Hinge />
-            <section className="lower-panel px-4 py-5" aria-label="スキャンパネル">
+            <section className="lower-panel mx-2 px-4 py-5" aria-label="スキャンパネル">
             <p className="font-pop note-outline text-center text-lg">
               {scanPhase === "tame" ? "ドクン…ドクン…" : "ピピッ…ピピッ…"}
             </p>
@@ -3362,6 +3743,10 @@ export function App() {
                 <span className="font-pop rounded-full border-[3px] border-[#14275c] bg-white px-3 py-1 text-sm text-[#14275c] shadow-[0_3px_0_#14275c]">
                   <Stars count={RARITY_STARS[yokai.rarity]} /> {yokai.rarity}
                 </span>
+                {/* 好物：白い帯の上に濃い文字で、写真を隠さずはっきり読めるように */}
+                <span className="font-pop rounded-full border-[3px] border-[#14275c] bg-white px-3.5 py-1 text-base text-[#14275c] shadow-[0_3px_0_#14275c]">
+                  好物：{yokai.favorite}
+                </span>
                 {entriesById.get(yokai.id) && (
                   <span className="font-pop rounded-full border-[3px] border-[#14275c] bg-white px-3 py-1 text-sm text-[#14275c] shadow-[0_3px_0_#14275c]">
                     これまで {entriesById.get(yokai.id)?.count} 回撮影
@@ -3423,6 +3808,72 @@ export function App() {
                   </p>
                 )
               ))}
+
+              {/* 封印妖怪を新規ゲットした直後の鍵外れ演出（メダルゲットの後にその場で） */}
+              <div ref={sealRevealRef}>
+                {/* 封印の鍵が1つ開いた（事前には封印妖怪は特定できない） */}
+                {sealRevealShown &&
+                  recordInfo?.locksOpened
+                    .filter((opened) => opened < 8)
+                    .map((opened, i) => (
+                      <div
+                        key={`lock-${i}-${opened}`}
+                        className="anim-pop-in mt-4 rounded-[var(--radius)] border-4 border-[#14275c] bg-white px-4 py-4 text-center shadow-[0_6px_0_#14275c]"
+                      >
+                        <LegendSealScene opened={opened} animateNewest flyingMedal={yokai} muted={muted} />
+                        <p className="font-pop mt-3 inline-block rounded-full bg-[#14275c] px-4 py-1 text-base text-white">
+                          🔓 レジェンド妖怪の封印の鍵が開いた！
+                        </p>
+                        <div className="mt-2 flex items-center justify-center gap-2">
+                          <SealLockProgress opened={opened} />
+                          <span className="font-pop text-base text-[#14275c]">{opened}/8</span>
+                        </div>
+                        <p className="mt-1 text-sm font-bold text-[#33475c]">
+                          {yokai.name}のメダルが鍵穴に入って、鎖が1本外れたよ。あと{8 - opened}つ開くと封印が解ける…！
+                        </p>
+                      </div>
+                    ))}
+
+                {/* 8体目：封印が全部解けてレジェンドが仲間になった */}
+                {sealRevealShown &&
+                  recordInfo?.justUnlockedLegends.map((legendId) => {
+                    const legend = YOKAI_BY_ID.get(legendId);
+                    if (!legend) return null;
+                    return (
+                      <div
+                        key={legendId}
+                        className="anim-pop-in relative mt-4 overflow-hidden rounded-[var(--radius)] border-4 border-amber-300 bg-gradient-to-b from-[#24104d] via-[#4c1d95] to-[#b45309] px-4 py-4 text-center text-white shadow-[0_0_36px_rgba(255,213,74,0.65),0_6px_0_#14275c]"
+                      >
+                        <LightParticles legend />
+                        <LegendSealScene
+                          opened={8}
+                          legend={legend}
+                          animateNewest
+                          flyingMedal={yokai}
+                          muted={muted}
+                          className="relative"
+                        />
+                        <p className="font-pop relative mt-3 inline-block rounded-full bg-white px-4 py-1 text-lg text-[#14275c]">
+                          🔓 封印が解けた！
+                        </p>
+                        <p className="font-pop relative mt-2 text-xl">
+                          レジェンド妖怪 {legend.name}が仲間になった！
+                        </p>
+                        <p className="relative mt-1 text-sm font-bold text-amber-100">
+                          ゲットした{yokai.name}のメダルで、最後の鍵が開いたよ！
+                        </p>
+                        <div className="relative mt-2 flex justify-center">
+                          <div className="anim-medal-get">
+                            <YokaiMedal yokai={legend} className="h-24 w-24" />
+                          </div>
+                        </div>
+                        <p className="font-pop relative mt-1 text-[#ffd94d]">
+                          {legend.name}の妖怪メダルをゲット！
+                        </p>
+                      </div>
+                    );
+                  })}
+              </div>
 
               {/* 全223種コンプリートで零式ゲット（追加妖怪が見えるようになる） */}
               {gekishaShown && recordInfo?.justUnlockedZeroWatch && (
@@ -3534,7 +3985,7 @@ export function App() {
                   className="menu-btn menu-cyan px-4 py-3"
                 >
                   <IconCamera />
-                  もう一度撮る
+                  もう一度探す
                 </button>
                 <button
                   type="button"
@@ -3774,7 +4225,7 @@ export function App() {
                           >
                             {currentPage.zero ? "零" : currentPage.special ? (enmaJoined ? "王" : "★") : (TRIBE_MARK[currentPage.label] ?? "妖")}
                           </span>
-                          {currentPage.zero ? "⌚ 零式の妖怪" : currentPage.special ? "★ 特別ページ" : currentPage.label}
+                          {currentPage.zero ? "⌚ 零式の妖怪" : currentPage.special ? "★ その他ページ" : currentPage.label}
                         </span>
                         <span className="text-xs font-bold whitespace-nowrap">
                           {currentPage.members.filter((y) => entriesById.has(y.id)).length} /{" "}
@@ -3807,6 +4258,75 @@ export function App() {
                       <div className="mt-4 grid grid-cols-3 gap-x-2 gap-y-4">
                         {currentPage.members.map((y) => renderMedalCell(y, currentPage.special))}
                       </div>
+
+                      {/* レジェンド封印：鍵の進捗だけ（封印妖怪は特定できない） */}
+                      {currentPage.special && !currentPage.zero && (
+                        <div className="mt-6 space-y-3">
+                          <p className="font-pop text-center text-sm text-amber-100">
+                            🔒 レジェンド妖怪の封印
+                          </p>
+                          {currentPage.members
+                            .filter((y) => y.isLegend)
+                            .map((legend) => {
+                              const joined = entriesById.has(legend.id);
+                              const opened = joined ? 8 : sealOpenedCount(legend.id);
+                              return (
+                                <button
+                                  key={legend.id}
+                                  type="button"
+                                  onClick={() => setSelectedMedal(legend)}
+                                  aria-label={
+                                    joined
+                                      ? `${legend.name}のメダルの詳細を見る`
+                                      : `No.${String(legend.no).padStart(3, "0")} レジェンド妖怪の封印。鍵が${opened}/8開いている`
+                                  }
+                                  className="block w-full rounded-[20px] border-[3px] border-[#14275c] bg-white px-3 py-3 text-left shadow-[0_4px_0_#14275c] transition-transform active:scale-[0.99]"
+                                >
+                                  <span className="flex items-center justify-between gap-2">
+                                    <span className="font-pop text-sm text-[#14275c]">
+                                      No.{String(legend.no).padStart(3, "0")} レジェンド妖怪
+                                      {joined ? ` ${legend.name}` : ""}
+                                    </span>
+                                    <span
+                                      className={`font-pop rounded-full px-2.5 py-0.5 text-xs ${
+                                        joined
+                                          ? "bg-amber-300 text-[#5c3d00]"
+                                          : "bg-[#14275c] text-white"
+                                      }`}
+                                    >
+                                      {joined ? "🔓 解放済み" : "🔒 封印中"}
+                                    </span>
+                                  </span>
+                                  <span className="mt-2 flex flex-wrap items-center gap-2">
+                                    <SealLockProgress opened={opened} />
+                                    <span className="font-pop text-base text-[#14275c]">
+                                      {opened}/8
+                                    </span>
+                                    <span className="text-xs font-bold text-[#33475c]">
+                                      {joined
+                                        ? "封印が解けて仲間になったよ！"
+                                        : "鍵が8つ開くと封印が解けるよ"}
+                                    </span>
+                                  </span>
+                                  <span className="mt-1.5 flex gap-1" aria-hidden="true">
+                                    {Array.from({ length: 8 }, (_, i) => (
+                                      <span
+                                        key={i}
+                                        className={`font-pop flex h-6 flex-1 items-center justify-center rounded-md border-2 text-[10px] ${
+                                          i < opened
+                                            ? "border-amber-500 bg-amber-100 text-[#5c3d00]"
+                                            : "border-[#c3cedb] bg-[#eef2f6] text-[#5f7186]"
+                                        }`}
+                                      >
+                                        {i < opened ? "🔓" : "？？？"}
+                                      </span>
+                                    ))}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                        </div>
+                      )}
 
                       {currentPage.special && !currentPage.zero && watchTier < 1 && LEGACY_YOKAI.some((y) => entriesById.has(y.id)) && (
                         <div className="mt-6">
@@ -3867,7 +4387,7 @@ export function App() {
                               "0 1px 0 rgba(20,39,92,.85), 1px 0 0 rgba(20,39,92,.55), -1px 0 0 rgba(20,39,92,.55)",
                           }}
                         >
-                          {page.zero ? "零式" : page.special ? "特別" : page.label.replace("族", "")}
+                          {page.zero ? "零式" : page.special ? "その他" : page.label.replace("族", "")}
                         </button>
                       ))}
                     </div>
@@ -4004,15 +4524,13 @@ export function App() {
                 className="absolute left-3 top-0 bottom-0 w-[5px] bg-gradient-to-b from-[#ffe9a8] via-[#d4a017] to-[#ffe9a8]"
               />
               <p className="relative z-10"><span className="font-pop inline-block rounded-full bg-[#14275c] px-3 py-0.5 text-[11px] tracking-[0.3em] text-white">妖怪大辞典</span></p>
-              {isSpecialMedal(selectedMedal) && !selectedEnmaSecret && (
+              {isSpecialMedal(selectedMedal) && !selectedEnmaSecret && !selectedMedal.isJewel && (
                 <span className="font-pop absolute -top-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border-[3px] border-[#14275c] bg-gradient-to-r from-amber-300 to-yellow-400 px-3 py-0.5 text-xs text-[#5c3d00] shadow-[0_3px_0_#14275c]">
                   {selectedMedal.id === "enma"
                     ? "特別メダル"
                     : selectedMedal.id === "tsuchinokopanda"
                       ? "シークレットメダル"
-                      : selectedMedal.isLegend
-                        ? "レジェンドメダル"
-                        : "宝石ニャンメダル"}
+                      : "レジェンドメダル"}
                 </span>
               )}
               <div className="relative flex justify-center pt-1">
@@ -4094,6 +4612,31 @@ export function App() {
                     </p>
                   )}
                 </>
+              ) : selectedMedal.isLegend ? (
+                <div className="relative mt-4">
+                  <LegendSealScene opened={sealOpenedCount(selectedMedal.id)} muted={muted} />
+                  <p className="font-pop mx-auto mt-3 w-fit max-w-full rounded-full bg-[#14275c] px-4 py-1 text-sm text-white">
+                    🔒 レジェンド妖怪は封印されているよ
+                  </p>
+                  <div className="mt-2 flex items-center justify-center gap-2 rounded-2xl bg-white/90 px-3 py-2">
+                    <SealLockProgress opened={sealOpenedCount(selectedMedal.id)} />
+                    <span className="font-pop text-base text-[#14275c]">
+                      {sealOpenedCount(selectedMedal.id)}/8
+                    </span>
+                  </div>
+                  <p className="mx-auto mt-2 w-fit max-w-full rounded-2xl bg-white/90 px-4 py-2 text-sm font-bold leading-relaxed text-[#33475c]">
+                    レンズでは出てこないよ。鍵が8つ全部開くと封印が解けて仲間になるよ！
+                  </p>
+                </div>
+              ) : selectedMedal.isJewel ? (
+                <div className="relative mt-4">
+                  <p className="font-pop mx-auto w-fit max-w-full rounded-full bg-[#14275c] px-4 py-1 text-sm text-white">
+                    💎 まだ出てこないよ
+                  </p>
+                  <p className="font-pop mx-auto mt-3 w-fit max-w-full rounded-2xl bg-white/90 px-4 py-3 text-base leading-relaxed text-[#33475c]">
+                    次回のアップデートをお楽しみに！
+                  </p>
+                </div>
               ) : (
                 <p className="font-pop mx-auto mt-4 w-fit max-w-full rounded-2xl bg-white/85 px-4 py-2 text-sm leading-relaxed text-[#33475c]">
                   {selectedEnmaSecret
@@ -4153,6 +4696,79 @@ export function App() {
             </div>
           </div>
         )}
+        {/* ---------------- 封印解放ゲット演出（読み込み時に解けた時） ---------------- */}
+        {legendGetQueue.length > 0 &&
+          !showWelcome &&
+          (screen === "home" || screen === "zukan") &&
+          (() => {
+            const legend = legendGetQueue[0] as Yokai;
+            const isEnma = legend.id === "enma";
+            return (
+              <div
+                className="fixed inset-0 z-50 flex items-end justify-center p-4 pb-safe sm:items-center"
+                role="dialog"
+                aria-modal="true"
+                aria-label={
+                  isEnma
+                    ? "エンマ大王が仲間になった"
+                    : `封印が解けて${legend.name}が仲間になった`
+                }
+              >
+                <div className="absolute inset-0 bg-[#1e1b4b]/75 backdrop-blur-[2px]" aria-hidden="true" />
+                <div className="anim-pop-in relative max-h-[92dvh] w-full max-w-sm overflow-y-auto rounded-[28px] border-4 border-amber-300 bg-gradient-to-b from-[#24104d] via-[#4c1d95] to-[#b45309] px-5 pt-5 pb-5 text-center text-white shadow-[0_8px_0_#14275c,0_0_44px_rgba(255,213,74,0.6)]">
+                  <LightParticles legend />
+                  {isEnma ? (
+                    <>
+                      <div className="relative flex justify-center">
+                        <div className="anim-medal-get">
+                          <YokaiMedal yokai={ENMA} className="h-28 w-28" />
+                        </div>
+                      </div>
+                      <p className="font-pop relative mt-3 inline-block rounded-full bg-white px-4 py-1 text-lg text-[#14275c]">
+                        👑 全223種コンプリート！
+                      </p>
+                      <p className="font-pop relative mt-2 text-xl">エンマ大王が仲間になった！</p>
+                      <p className="font-pop relative mt-1 text-[#ffd94d]">
+                        エンマ大王の妖怪メダルをゲット！
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <LegendSealScene
+                        key={legend.id}
+                        opened={8}
+                        legend={legend}
+                        animateNewest
+                        muted={muted}
+                        className="relative"
+                      />
+                      <p className="font-pop relative mt-3 inline-block rounded-full bg-white px-4 py-1 text-lg text-[#14275c]">
+                        🔓 封印が解けた！
+                      </p>
+                      <p className="font-pop relative mt-2 text-xl">
+                        レジェンド妖怪 {legend.name}が仲間になった！
+                      </p>
+                      <div className="relative mt-2 flex justify-center">
+                        <div className="anim-medal-get">
+                          <YokaiMedal yokai={legend} className="h-24 w-24" />
+                        </div>
+                      </div>
+                      <p className="font-pop relative mt-1 text-[#ffd94d]">
+                        {legend.name}の妖怪メダルをゲット！
+                      </p>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setLegendGetQueue((q) => q.slice(1))}
+                    className="btn-sun relative mt-4 px-6 py-3 text-base"
+                  >
+                    やった！
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         {/* ---------------- 零式ゲット演出（既に223枚の人が開いた時） ---------------- */}
         {showZeroGet && screen === "home" && (
           <div
