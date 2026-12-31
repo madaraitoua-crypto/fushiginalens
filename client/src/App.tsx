@@ -64,7 +64,7 @@ const SITE_CREDIT =
 const SITE_FOOTER_NOTE =
   "非公式ファンサイト（非営利）／写真は端末内だけで処理され、サーバーに保存されません";
 /** 公開URLが決まったらここに入れる。シェア文面・コピーに自動で付く */
-const SITE_URL = "";
+const SITE_URL = "https://madaraitoua-crypto.github.io/fushiginalens/";
 const WELCOME_KEY = "husigi-lens-welcomed-v1";
 
 /** あそびかた（初回案内とホームで共通） */
